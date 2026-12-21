@@ -550,18 +550,20 @@ async fn get_ingestion_health(State(state): State<Arc<AppState>>) -> Json<Ingest
     let mut h = state.health.lock().await.clone();
     h.uptime_seconds = state.started_at.elapsed().as_secs();
 
-    // Jika baru restart & belum ada ingest langsung lewat API, hitung ringkasan dari Cosmos DB
-    if h.total_received == 0 {
-        if let Some(repo) = &state.repo {
-            let inf_list = repo.list_inference(true, None, 500).await.unwrap_or_default();
-            let dl_list = repo.list_dead_letters(500).await.unwrap_or_default();
-            let alarm_list = repo.list_alarms(500).await.unwrap_or_default();
-            h.accepted_count = inf_list.len() as u64;
-            h.dead_letter_count = dl_list.len() as u64;
-            h.total_received = h.accepted_count + h.dead_letter_count;
-            h.ts_fallback_count = inf_list.iter().filter(|x| x.ts_fallback_used).count() as u64;
-            h.alarm_count = alarm_list.len() as u64;
-            h.last_ingest_at = inf_list.first().map(|x| x.ts_effective);
+    if let Some(repo) = &state.repo {
+        let accepted = repo.count_inference(true).await.unwrap_or(h.accepted_count);
+        let dead_letters = repo.count_dead_letters().await.unwrap_or(h.dead_letter_count);
+        let alarms = repo.count_alarms().await.unwrap_or(h.alarm_count);
+
+        h.accepted_count = accepted;
+        h.dead_letter_count = dead_letters;
+        h.total_received = accepted + dead_letters;
+        h.alarm_count = alarms;
+
+        if let Ok(latest) = repo.list_inference(true, None, 1).await {
+            if let Some(first) = latest.first() {
+                h.last_ingest_at = Some(first.ts_effective);
+            }
         }
     }
 

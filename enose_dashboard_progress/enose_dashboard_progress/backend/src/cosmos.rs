@@ -51,20 +51,7 @@ impl CosmosRepo {
 
     /// Query ringan ke Cosmos DB untuk memastikan koneksi & kredensial aktif.
     pub async fn ping_count(&self) -> anyhow::Result<u64> {
-        let mut pager = self
-            .container
-            .query_items::<Value>(
-                "SELECT TOP 1 c.id FROM c",
-                FeedScope::full_container(),
-                None,
-            )
-            .await?;
-        if let Some(res) = pager.next().await {
-            let _ = res?;
-            Ok(1)
-        } else {
-            Ok(0)
-        }
+        self.count_telemetry_all().await
     }
 
     #[allow(dead_code)]
@@ -168,7 +155,7 @@ impl CosmosRepo {
         }
 
         let query = format!(
-            "SELECT TOP {} * FROM c WHERE {}",
+            "SELECT TOP {} * FROM c WHERE {} ORDER BY c._ts DESC",
             limit.clamp(1, 1000),
             clauses.join(" AND ")
         );
@@ -372,7 +359,45 @@ impl CosmosRepo {
         items.sort_by(|a, b| b.uploaded_at.cmp(&a.uploaded_at));
         Ok(items)
     }
+    async fn query_count(
+        &self,
+        container: &ContainerClient,
+        query: &str,
+    ) -> anyhow::Result<u64> {
+        let mut pager = container
+            .query_items::<u64>(query, FeedScope::full_container(), None)
+            .await?;
+        if let Some(res) = pager.next().await {
+            Ok(res?)
+        } else {
+            Ok(0)
+        }
+    }
 
+    pub async fn count_inference(&self, include_synthetic: bool) -> anyhow::Result<u64> {
+        let mut clauses = vec![
+            "(c.doc_type = 'inference' OR c.data.tugas = 'klasifikasi' OR c.data.topic = 'telemetry/inference' OR IS_DEFINED(c.data.label) OR IS_DEFINED(c.label))".to_string()
+        ];
+        if !include_synthetic {
+            clauses.push("(c.synthetic = false OR NOT IS_DEFINED(c.synthetic))".to_string());
+        }
+        let query = format!("SELECT VALUE COUNT(1) FROM c WHERE {}", clauses.join(" AND "));
+        self.query_count(&self.container, &query).await
+    }
+
+    pub async fn count_dead_letters(&self) -> anyhow::Result<u64> {
+        let query = "SELECT VALUE COUNT(1) FROM c WHERE (NOT IS_DEFINED(c.doc_type) OR c.doc_type != 'ota_campaign')";
+        self.query_count(&self.dead_letter_container, query).await
+    }
+
+    pub async fn count_alarms(&self) -> anyhow::Result<u64> {
+        let query = "SELECT VALUE COUNT(1) FROM c WHERE c.doc_type = 'alarm' OR CONTAINS(c.id, 'event-alarm')";
+        self.query_count(&self.container, query).await
+    }
+
+    pub async fn count_telemetry_all(&self) -> anyhow::Result<u64> {
+        self.query_count(&self.container, "SELECT VALUE COUNT(1) FROM c").await
+    }
     async fn query_list<T>(&self, query: &str) -> anyhow::Result<Vec<T>>
     where
         T: for<'de> Deserialize<'de> + Send + 'static,
